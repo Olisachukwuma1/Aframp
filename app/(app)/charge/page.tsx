@@ -2,12 +2,15 @@
 
 import { useState } from 'react'
 import { useRouter } from 'next/navigation'
-import { Delete } from 'lucide-react'
+import { Delete, RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { api, ApiError } from '@/lib/api'
 import { DECIMALS, parseAmountToStroops } from '@/lib/money'
 import { useAuthenticatedSession } from '@/components/session-provider'
+import { useXlmNgnRate } from '@/hooks/use-xlm-ngn-rate'
+import { calculateFiatEquivalent } from '@/lib/charge'
+import { APP_LOCALE } from '@/lib/locale'
 import { cn } from '@/lib/utils'
 
 /**
@@ -27,10 +30,12 @@ export default function ChargePage() {
   const [error, setError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
 
+  const { rateState, refresh: fetchRate } = useXlmNgnRate()
+
   const stroops = parseAmountToStroops(input)
   const canCharge = stroops !== null && stroops > 0n && !submitting
 
-  function press(key: (typeof KEYS)[number]) {
+  const press = useCallback((key: (typeof KEYS)[number]) => {
     setError(null)
     setInput((current) => {
       if (key === 'backspace') return current.slice(0, -1)
@@ -41,9 +46,9 @@ export default function ChargePage() {
       if (current === '0') return key
       return current + key
     })
-  }
+  }, [])
 
-  async function charge() {
+  const charge = useCallback(async () => {
     if (stroops === null || stroops <= 0n) return
     setSubmitting(true)
     setError(null)
@@ -58,19 +63,103 @@ export default function ChargePage() {
       }
       setSubmitting(false)
     }
-  }
+  }, [stroops, token, allowPartial, router])
+
+  useEffect(() => {
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.ctrlKey || event.metaKey || event.altKey) return
+
+      const target = event.target as HTMLElement | null
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return
+
+      if (event.key === 'Backspace') {
+        event.preventDefault()
+        press('backspace')
+        return
+      }
+      if (event.key === 'Enter') {
+        event.preventDefault()
+        if (canCharge) void charge()
+        return
+      }
+      if (event.key === '.') {
+        event.preventDefault()
+        press('.')
+        return
+      }
+      if (/^[0-9]$/.test(event.key)) {
+        event.preventDefault()
+        press(event.key as (typeof KEYS)[number])
+      }
+    }
+
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [press, charge, canCharge])
 
   return (
     <div className="mx-auto flex min-h-full max-w-sm flex-col gap-6">
+      <h1 className="sr-only">Create a charge</h1>
       <div className="flex flex-1 flex-col items-center justify-center gap-2 py-8">
         <p className="text-dim text-xs font-bold tracking-widest uppercase">Amount to charge</p>
         <p className="flex items-baseline gap-2 tabular-nums">
-          <span className={cn('text-5xl font-bold tracking-tight', !input && 'text-dim')}>
+          <span
+            data-testid="charge-amount"
+            className={cn('text-5xl font-bold tracking-tight', !input && 'text-dim')}
+          >
             {input || '0'}
           </span>
           <span className="text-dim text-lg font-medium">{ASSET}</span>
         </p>
+        <p className="text-dim max-w-xs text-center text-xs">
+          Charges are in XLM for now so customers get a scannable code. Naira (cNGN) charges are
+          coming.
+        </p>
+
+        {rateState.data && (
+          <p className="text-dim text-sm font-medium tabular-nums" data-testid="fiat-equivalent">
+            {calculateFiatEquivalent(input, rateState.data.rate)}
+          </p>
+        )}
+
+        <div className="mt-2 flex items-center gap-2 text-xs text-dim">
+          <span>
+            {rateState.data ? (
+              <>
+                1 {ASSET} ≈ ₦
+                {rateState.data.rate.toLocaleString(APP_LOCALE, { maximumFractionDigits: 2 })}
+              </>
+            ) : rateState.isLoading ? (
+              'Loading rate…'
+            ) : (
+              'Rate unavailable'
+            )}
+          </span>
+          <span>•</span>
+          <span>Refresh in {rateState.countdown}s</span>
+          <button
+            type="button"
+            onClick={() => void fetchRate()}
+            disabled={rateState.isLoading}
+            aria-label="Refresh exchange rate"
+            className="hover:text-foreground inline-flex items-center text-dim transition-colors disabled:opacity-50"
+          >
+            <RefreshCw className={cn('size-3', rateState.isLoading && 'animate-spin')} />
+          </button>
+        </div>
       </div>
+
+      {rateState.warning && (
+        <Alert variant="notice" data-testid="stale-warning">
+          <AlertDescription>{rateState.warning}</AlertDescription>
+        </Alert>
+      )}
+
+      {rateState.error && !rateState.data && (
+        <Alert variant="notice">
+          <AlertDescription>{rateState.error}</AlertDescription>
+        </Alert>
+      )}
 
       {error && (
         <Alert variant="destructive">

@@ -1,38 +1,49 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
-import { Badge } from '@/components/ui/badge'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import dynamic from 'next/dynamic'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { LoadingSpinner } from '@/components/ui/loading-spinner'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
+import type { WithdrawalConfirmation } from '@/components/withdraw/confirm-withdrawal-dialog'
+import { WithdrawKycGate } from '@/components/withdraw/withdraw-kyc-gate'
+import { WithdrawForm } from '@/components/withdraw/withdraw-form'
+import { WithdrawNotices } from '@/components/withdraw/withdraw-notices'
+import { RecentWithdrawals } from '@/components/withdraw/recent-withdrawals'
 import { api, ApiError, type Balance, type Withdrawal, type WithdrawalStatus } from '@/lib/api'
-import { formatStroops, isWholeKobo, parseAmountToStroops } from '@/lib/money'
-import { useAuthenticatedSession } from '@/components/session-provider'
+import { formatStroops, parseAmountToStroops } from '@/lib/money'
+import { useAuthenticatedSession, useSession } from '@/components/session-provider'
 import {
   getBankOptions,
   getWithdrawableAssets,
   getWithdrawalAssetConfig,
+  validateWithdrawal,
   type WithdrawalAsset,
 } from '@/lib/withdraw'
+import { NIGERIA_BANKS, type Bank } from '@/lib/banks'
+import {
+  detectWithdrawalChanges,
+  hasActiveWithdrawal,
+  showSystemNotification,
+  snapshotStatuses,
+  type WithdrawalNotice,
+} from '@/lib/withdrawal-notifications'
 
-const STATUS_LABEL: Record<WithdrawalStatus, string> = {
-  pending: 'Pending',
-  processing: 'Processing',
-  completed: 'Paid out',
-  failed: 'Failed',
-}
+// The confirmation dialog only opens after the form is submitted, so keep the
+// Radix alert-dialog code out of the route's initial JavaScript.
+const ConfirmWithdrawalDialog = dynamic(
+  () =>
+    import('@/components/withdraw/confirm-withdrawal-dialog').then(
+      (mod) => mod.ConfirmWithdrawalDialog
+    ),
+  { ssr: false }
+)
+
+const PAGE_SIZE = 20
+const POLL_INTERVAL_MS = 10_000
 
 export default function WithdrawPage() {
   const { token } = useAuthenticatedSession()
+  const { me, meLoading, meError } = useSession()
   const [balances, setBalances] = useState<Balance[] | null>(null)
   const [withdrawals, setWithdrawals] = useState<Withdrawal[]>([])
   const [asset, setAsset] = useState<WithdrawalAsset>('cNGN')
@@ -41,13 +52,57 @@ export default function WithdrawPage() {
   const [accountNumber, setAccountNumber] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  const [notices, setNotices] = useState<WithdrawalNotice[]>([])
+  const [nigeriaBanks, setNigeriaBanks] = useState<Bank[]>(NIGERIA_BANKS)
+  const [banksLoading, setBanksLoading] = useState(false)
+
+  useEffect(() => {
+    let isMounted = true
+    async function loadBanks() {
+      setBanksLoading(true)
+      try {
+        const res = await fetch('/api/banks')
+        if (!res.ok) throw new Error('Failed to fetch banks')
+        const json = await res.json()
+        const list = Array.isArray(json) ? json : json?.data
+        if (Array.isArray(list) && list.length > 0 && isMounted) {
+          setNigeriaBanks(
+            list.map((b: { code: string | number; name: string }) => ({
+              code: String(b.code),
+              name: String(b.name),
+            }))
+          )
+        }
+      } catch {
+        if (isMounted) {
+          setNigeriaBanks(NIGERIA_BANKS)
+        }
+      } finally {
+        if (isMounted) {
+          setBanksLoading(false)
+        }
+      }
+    }
+
+    void loadBanks()
+    return () => {
+      isMounted = false
+    }
+  }, [])
+
+  const [limit, setLimit] = useState(PAGE_SIZE)
+  const [loadingMore, setLoadingMore] = useState(false)
+  // The API only takes a limit, so a full page back means there may be older entries.
+  const hasMore = withdrawals.length >= limit
+
+  const [confirmation, setConfirmation] = useState<WithdrawalConfirmation | null>(null)
 
   const load = useCallback(
     async (signal?: AbortSignal) => {
       try {
         const [nextBalances, nextWithdrawals] = await Promise.all([
           api.getBalances(token, signal),
-          api.listWithdrawals(token, 20, signal),
+          api.listWithdrawals(token, limit, signal),
         ])
         setBalances(nextBalances)
         setWithdrawals(nextWithdrawals)
@@ -62,7 +117,7 @@ export default function WithdrawPage() {
         setBalances([])
       }
     },
-    [token]
+    [token, limit]
   )
 
   useEffect(() => {
@@ -70,6 +125,49 @@ export default function WithdrawPage() {
     void load(controller.signal)
     return () => controller.abort()
   }, [load])
+
+  // Remember each withdrawal's last status so a pending → paid/failed
+  // transition can be announced, whether it lands via polling or a reload.
+  const seenStatuses = useRef<Map<string, WithdrawalStatus> | null>(null)
+  useEffect(() => {
+    if (seenStatuses.current) {
+      const changes = detectWithdrawalChanges(seenStatuses.current, withdrawals)
+      if (changes.length > 0) {
+        setNotices((current) => [...changes, ...current])
+        changes.forEach((notice) => void showSystemNotification(notice))
+      }
+    }
+    seenStatuses.current = snapshotStatuses(withdrawals)
+  }, [withdrawals])
+
+  // Keep checking while a cash-out is still with the provider, so the merchant
+  // hears the outcome without reopening the page.
+  const active = hasActiveWithdrawal(withdrawals)
+  useEffect(() => {
+    if (!active) return
+    const timer = setInterval(() => {
+      api
+        .listWithdrawals(token, limit)
+        .then(setWithdrawals)
+        .catch(() => {
+          // Transient; the next tick retries.
+        })
+    }, POLL_INTERVAL_MS)
+    return () => clearInterval(timer)
+  }, [active, token, limit])
+
+  async function loadMore() {
+    const nextLimit = limit + PAGE_SIZE
+    setLoadingMore(true)
+    try {
+      setWithdrawals(await api.listWithdrawals(token, nextLimit))
+      setLimit(nextLimit)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not load older cash-outs')
+    } finally {
+      setLoadingMore(false)
+    }
+  }
 
   const withdrawableAssets = useMemo(() => getWithdrawableAssets(balances ?? []), [balances])
   const config = getWithdrawalAssetConfig(asset)
@@ -86,35 +184,48 @@ export default function WithdrawPage() {
   // If the selected asset no longer has a balance (e.g. after a cash-out), fall
   // back to the first asset the merchant can still cash out.
   useEffect(() => {
-    if (withdrawableAssets.length === 0 || withdrawableAssets.includes(asset)) return
-    selectAsset(withdrawableAssets[0])
+    const first = withdrawableAssets[0]
+    if (first && !withdrawableAssets.includes(asset)) {
+      selectAsset(first)
+    }
   }, [withdrawableAssets, asset, selectAsset])
 
-  function validate(): string | null {
-    if (stroops === null || stroops <= 0n) return 'Enter an amount to cash out.'
-    if (!isWholeKobo(stroops)) return 'Amount must have at most 2 decimal places.'
-    if (stroops < config.minimumStroops)
-      return `The smallest cash-out is ${formatStroops(config.minimumStroops)} ${asset}.`
-    if (stroops > available) return 'That is more than your available balance.'
-    if (!bankCode) return 'Choose your bank.'
-    if (accountNumber.length !== config.accountNumberLength) {
-      return `Account numbers are ${config.accountNumberLength} digits.`
-    }
-    return null
-  }
-
-  async function submit(event: React.FormEvent) {
+  function submit(event: React.FormEvent) {
     event.preventDefault()
-    const problem = validate()
+    const bankOptions = asset === 'cNGN' ? nigeriaBanks : getBankOptions(asset)
+    const problem = validateWithdrawal(
+      stroops,
+      config,
+      available,
+      bankCode,
+      accountNumber,
+      bankOptions
+    )
     if (problem) {
       setError(problem)
       return
     }
 
+    const bankName = bankOptions.find((bank) => bank.code === bankCode)?.name ?? bankCode
+    setError(null)
+    setConfirmation({ amount: stroops!, asset, bankCode, bankName, accountNumber })
+  }
+
+  async function confirmWithdrawal() {
+    if (!confirmation) return
+
+    const request = confirmation
+    setConfirmation(null)
     setSubmitting(true)
     setError(null)
     try {
-      await api.createWithdrawal(token, stroops!, bankCode, accountNumber, asset)
+      await api.createWithdrawal(
+        token,
+        request.amount,
+        request.bankCode,
+        request.accountNumber,
+        request.asset
+      )
       setAmount('')
       setBankCode('')
       setAccountNumber('')
@@ -127,12 +238,26 @@ export default function WithdrawPage() {
     }
   }
 
-  if (!balances) {
+  // A failed /me leaves `me` null; fall through so the error below is shown.
+  const profileError = !meError
+    ? null
+    : meError instanceof ApiError && meError.status === 0
+      ? 'backend-down'
+      : meError instanceof Error
+        ? meError.message
+        : 'Could not load your cash-out details'
+  const shownError = error ?? profileError
+
+  if (!balances || meLoading) {
     return (
       <div className="flex justify-center py-16">
         <LoadingSpinner />
       </div>
     )
+  }
+
+  if (me && me.kyc_status !== 'approved') {
+    return <WithdrawKycGate kycStatus={me.kyc_status} />
   }
 
   return (
@@ -145,6 +270,11 @@ export default function WithdrawPage() {
       </header>
 
       <div className="mt-6 max-w-xl space-y-5">
+        <WithdrawNotices
+          notices={notices}
+          onDismiss={(id) => setNotices((current) => current.filter((n) => n.id !== id))}
+        />
+
         {withdrawableAssets.length === 0 && (
           <Alert>
             <AlertDescription>
@@ -154,123 +284,40 @@ export default function WithdrawPage() {
           </Alert>
         )}
 
-        <form
+        <WithdrawForm
+          asset={asset}
+          amount={amount}
+          bankCode={bankCode}
+          accountNumber={accountNumber}
+          available={available}
+          withdrawableAssets={withdrawableAssets}
+          banks={asset === 'cNGN' ? nigeriaBanks : getBankOptions(asset)}
+          banksLoading={banksLoading}
+          submitting={submitting}
+          error={shownError}
+          onAssetChange={selectAsset}
+          onAmountChange={setAmount}
+          onBankCodeChange={setBankCode}
+          onAccountNumberChange={setAccountNumber}
           onSubmit={submit}
-          className="bg-panel border-hairline flex flex-col gap-4 rounded-2xl border p-5"
-        >
-          {error && (
-            <Alert variant="destructive">
-              <AlertDescription>
-                {error === 'backend-down'
-                  ? "We can't connect to the payment server right now. Please try again in a moment."
-                  : error}
-              </AlertDescription>
-            </Alert>
-          )}
+        />
 
-          {withdrawableAssets.length > 1 && (
-            <div className="space-y-2">
-              <Label htmlFor="asset">Asset</Label>
-              <Select
-                value={asset}
-                onValueChange={(value) => selectAsset(value as WithdrawalAsset)}
-              >
-                <SelectTrigger id="asset">
-                  <SelectValue placeholder="Choose an asset" />
-                </SelectTrigger>
-                <SelectContent>
-                  {withdrawableAssets.map((withdrawable) => (
-                    <SelectItem key={withdrawable} value={withdrawable}>
-                      {withdrawable}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-          )}
-
-          <div className="space-y-2">
-            <Label htmlFor="amount">Amount ({asset})</Label>
-            <Input
-              id="amount"
-              inputMode="decimal"
-              placeholder="0.00"
-              value={amount}
-              disabled={available === 0n}
-              onChange={(event) => setAmount(event.target.value)}
-            />
-          </div>
-
-          <div className="space-y-2">
-            <Label htmlFor="bank">Bank</Label>
-            <Select value={bankCode} onValueChange={setBankCode} disabled={available === 0n}>
-              <SelectTrigger id="bank">
-                <SelectValue placeholder="Choose your bank" />
-              </SelectTrigger>
-              <SelectContent>
-                {getBankOptions(asset).map((bank) => (
-                  <SelectItem key={bank.code} value={bank.code}>
-                    {bank.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-
-          <div className="space-y-2">
-            <Label htmlFor="account">Account number</Label>
-            <Input
-              id="account"
-              inputMode="numeric"
-              maxLength={config.accountNumberLength}
-              placeholder="0123456789"
-              value={accountNumber}
-              disabled={available === 0n}
-              onChange={(event) =>
-                setAccountNumber(
-                  event.target.value.replace(/\D/g, '').slice(0, config.accountNumberLength)
-                )
-              }
-            />
-          </div>
-
-          <Button type="submit" size="lg" disabled={submitting || available === 0n}>
-            {submitting ? 'Sending…' : 'Cash out'}
-          </Button>
-        </form>
-
-        {withdrawals.length > 0 && (
-          <section className="space-y-3">
-            <h2 className="text-dim text-xs font-bold tracking-widest uppercase">
-              Recent cash-outs
-            </h2>
-            <ul className="border-hairline divide-y">
-              {withdrawals.map((withdrawal) => (
-                <li key={withdrawal.id} className="space-y-1 py-3">
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="font-bold tabular-nums text-white">
-                      {formatStroops(withdrawal.amount_stroops)} {withdrawal.asset}
-                    </span>
-                    <Badge
-                      variant={
-                        withdrawal.status === 'completed'
-                          ? 'default'
-                          : withdrawal.status === 'failed'
-                            ? 'destructive'
-                            : 'secondary'
-                      }
-                    >
-                      {STATUS_LABEL[withdrawal.status] ?? withdrawal.status}
-                    </Badge>
-                  </div>
-                  {withdrawal.failure_reason && (
-                    <p className="text-dim text-xs">{withdrawal.failure_reason}</p>
-                  )}
-                </li>
-              ))}
-            </ul>
-          </section>
+        {confirmation && (
+          <ConfirmWithdrawalDialog
+            confirmation={confirmation}
+            submitting={submitting}
+            onCancel={() => setConfirmation(null)}
+            onConfirm={() => void confirmWithdrawal()}
+          />
         )}
+
+        <RecentWithdrawals
+          withdrawals={withdrawals}
+          banks={asset === 'cNGN' ? nigeriaBanks : getBankOptions(asset)}
+          hasMore={hasMore}
+          loadingMore={loadingMore}
+          onLoadMore={loadMore}
+        />
       </div>
     </div>
   )

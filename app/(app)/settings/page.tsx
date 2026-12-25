@@ -1,170 +1,142 @@
 'use client'
 
-import { useState } from 'react'
-import { useAuthenticatedSession } from '@/components/session-provider'
-import { api } from '@/lib/api'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
-import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from '@/components/ui/alert-dialog'
+import { useEffect, useState } from 'react'
+import { useRouter } from 'next/navigation'
 import { Alert, AlertDescription } from '@/components/ui/alert'
+import { Avatar, AvatarFallback } from '@/components/ui/avatar'
 import { Separator } from '@/components/ui/separator'
+import { LoadingSpinner } from '@/components/ui/loading-spinner'
+import { ActiveSessions } from '@/components/active-sessions'
+import { api, type Me } from '@/lib/api'
+import { useAuthenticatedSession, useSession } from '@/components/session-provider'
+import { ProfileDetailsSection } from '@/components/settings/profile-details-section'
+import { EmailAddressSection } from '@/components/settings/email-address-section'
+import { PhoneNumberSection } from '@/components/settings/phone-number-section'
+import { NotificationsSection } from '@/components/settings/notifications-section'
+import { AccountDeletionSection } from '@/components/settings/account-deletion-section'
 
-export default function SettingsPage() {
-  const { token, signOut } = useAuthenticatedSession()
-  const [destinationAddress, setDestinationAddress] = useState('')
-  const [confirmationText, setConfirmationText] = useState('')
-  const [isClosing, setIsClosing] = useState(false)
+function getInitials(name: string | null): string {
+  if (!name) return '?'
+  return name
+    .split(' ')
+    .map((w) => w[0])
+    .filter(Boolean)
+    .slice(0, 2)
+    .join('')
+    .toUpperCase()
+}
+
+export default function ProfilePage() {
+  const { token } = useAuthenticatedSession()
+  const { signOut, refreshMe, me: cachedMe, meLoading, meError } = useSession()
+  const router = useRouter()
+
+  const [me, setMe] = useState<Me | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [success, setSuccess] = useState<string | null>(null)
 
-  const isValidStellarAddress = (address: string) => {
-    return /^G[A-Z0-9]{55}$/.test(address)
+  // The profile is loaded once by the session provider; seed the editable form from it.
+  useEffect(() => {
+    if (cachedMe && !me) {
+      setMe(cachedMe)
+    }
+  }, [cachedMe, me])
+
+  function showSuccess(message: string) {
+    setSuccess(message)
+    setTimeout(() => setSuccess(null), 4000)
   }
 
-  const canProceed = 
-    isValidStellarAddress(destinationAddress) && 
-    confirmationText === 'CLOSE'
-
-  const handleCloseAccount = async () => {
-    if (!canProceed) return
-
-    setIsClosing(true)
+  async function deleteAccount() {
     setError(null)
-
     try {
-      await api.closeMerchantAccount(token, destinationAddress)
-      
-      // Clear session and redirect to login
+      await api.deleteAccount(token)
       signOut()
-      window.location.href = '/login?closed=true'
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to close account')
-      setIsClosing(false)
+      router.replace('/login')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not delete account')
+      throw cause
     }
   }
 
-  return (
-    <div className="container max-w-4xl py-8 space-y-8">
-      <div>
-        <h1 className="text-3xl font-bold tracking-tight">Settings</h1>
-        <p className="text-muted-foreground mt-2">
-          Manage your merchant account and preferences
-        </p>
+  if (!me && (meLoading || cachedMe)) {
+    return (
+      <div className="flex justify-center py-16">
+        <LoadingSpinner />
       </div>
+    )
+  }
+
+  const loadError = meError
+    ? meError instanceof Error
+      ? meError.message
+      : 'Could not load profile'
+    : null
+  const shownError = error ?? loadError
+  const displayName = me?.merchant_name ?? me?.name ?? 'Merchant'
+  const displayEmail = me?.email ?? ''
+  const displayPhone = me?.phone_number || 'Not set'
+
+  return (
+    <div className="space-y-8">
+      {/* Header with avatar */}
+      <div className="flex items-center gap-4">
+        <Avatar size="lg" className="bg-primary text-primary-foreground">
+          <AvatarFallback className="text-lg font-bold">{getInitials(displayName)}</AvatarFallback>
+        </Avatar>
+        <div>
+          <h2 className="text-lg font-bold tracking-tight text-white">{displayName}</h2>
+          <p className="text-dim text-sm">{displayEmail}</p>
+        </div>
+      </div>
+
+      {success && (
+        <Alert className="border-emerald-500/30 bg-emerald-500/10">
+          <AlertDescription className="text-emerald-200">{success}</AlertDescription>
+        </Alert>
+      )}
+
+      {shownError && (
+        <Alert variant="destructive">
+          <AlertDescription>{shownError}</AlertDescription>
+        </Alert>
+      )}
+
+      <ProfileDetailsSection
+        token={token}
+        initialName={me?.name ?? ''}
+        initialMerchantName={me?.merchant_name ?? ''}
+        onUpdated={(updated) => setMe((prev) => (prev ? { ...prev, ...updated } : prev))}
+        refreshMe={refreshMe}
+        onSuccess={showSuccess}
+        onError={setError}
+      />
+
+      <EmailAddressSection
+        token={token}
+        currentEmail={me?.email ?? ''}
+        onSuccess={showSuccess}
+        onError={setError}
+      />
+
+      <PhoneNumberSection
+        token={token}
+        displayPhone={displayPhone}
+        refreshMe={refreshMe}
+        onSuccess={showSuccess}
+      />
+
+      <NotificationsSection />
+
+      <ActiveSessions />
 
       <Separator />
 
-      {/* Danger Zone */}
-      <Card className="border-destructive">
-        <CardHeader>
-          <CardTitle className="text-destructive">Danger Zone</CardTitle>
-          <CardDescription>
-            Irreversible actions that permanently affect your merchant account
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-6">
-          <div className="space-y-4">
-            <div>
-              <h3 className="text-lg font-semibold mb-2">Close Merchant Account</h3>
-              <p className="text-sm text-muted-foreground mb-4">
-                This will sweep all remaining balances to your specified Stellar address
-                and permanently close your merchant account. This action cannot be undone.
-              </p>
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor="destination">Destination Stellar Address</Label>
-              <Input
-                id="destination"
-                placeholder="GXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
-                value={destinationAddress}
-                onChange={(e) => setDestinationAddress(e.target.value)}
-                className={
-                  destinationAddress && !isValidStellarAddress(destinationAddress)
-                    ? 'border-destructive'
-                    : ''
-                }
-              />
-              {destinationAddress && !isValidStellarAddress(destinationAddress) && (
-                <p className="text-sm text-destructive">
-                  Invalid Stellar address format
-                </p>
-              )}
-            </div>
-
-            {error && (
-              <Alert variant="destructive">
-                <AlertDescription>{error}</AlertDescription>
-              </Alert>
-            )}
-
-            <AlertDialog>
-              <AlertDialogTrigger asChild>
-                <Button
-                  variant="destructive"
-                  disabled={!isValidStellarAddress(destinationAddress)}
-                >
-                  Close Account
-                </Button>
-              </AlertDialogTrigger>
-              <AlertDialogContent>
-                <AlertDialogHeader>
-                  <AlertDialogTitle>Are you absolutely sure?</AlertDialogTitle>
-                  <AlertDialogDescription className="space-y-4">
-                    <p>
-                      This action will:
-                    </p>
-                    <ul className="list-disc list-inside space-y-1 text-sm">
-                      <li>Sweep all remaining XLM and token balances to {destinationAddress}</li>
-                      <li>Merge your Stellar merchant account</li>
-                      <li>Permanently delete your merchant account data</li>
-                      <li>Log you out immediately</li>
-                    </ul>
-                    <p className="font-semibold">
-                      This action is irreversible and cannot be undone.
-                    </p>
-                    <div className="space-y-2">
-                      <Label htmlFor="confirm">
-                        Type <span className="font-mono font-bold">CLOSE</span> to confirm
-                      </Label>
-                      <Input
-                        id="confirm"
-                        placeholder="Type CLOSE"
-                        value={confirmationText}
-                        onChange={(e) => setConfirmationText(e.target.value)}
-                        autoComplete="off"
-                      />
-                    </div>
-                  </AlertDialogDescription>
-                </AlertDialogHeader>
-                <AlertDialogFooter>
-                  <AlertDialogCancel onClick={() => setConfirmationText('')}>
-                    Cancel
-                  </AlertDialogCancel>
-                  <AlertDialogAction
-                    onClick={handleCloseAccount}
-                    disabled={!canProceed || isClosing}
-                    className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-                  >
-                    {isClosing ? 'Closing Account...' : 'Close Account Permanently'}
-                  </AlertDialogAction>
-                </AlertDialogFooter>
-              </AlertDialogContent>
-            </AlertDialog>
-          </div>
-        </CardContent>
-      </Card>
+      <AccountDeletionSection
+        displayEmail={displayEmail}
+        onDelete={deleteAccount}
+        onError={setError}
+      />
     </div>
   )
 }

@@ -3,13 +3,23 @@
 import { useEffect, useState } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
+import { WifiOff } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { useSession } from '@/components/session-provider'
+import { isOffline } from '@/lib/api'
+import { safeSessionStorage } from '@/lib/safe-storage'
+import { CHALLENGE_SESSION_KEY } from '@/lib/otp-challenge'
+import { TERMS_VERSION } from '@/lib/legal'
+import { AuthHeader } from '@/components/brand/auth-header'
+import { DEFAULT_PHONE_COUNTRY, getPhoneCountry, normalizePhone } from '@/lib/phone'
+import { isCommonPassword } from '@/lib/password-strength'
+import { SignupFields } from '@/components/auth/signup-fields'
+import { ConsentCheckbox } from '@/components/auth/consent-checkbox'
 
 const MIN_PASSWORD_LENGTH = 8
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
 export default function SignupPage() {
   const { session, ready, signUp } = useSession()
@@ -17,7 +27,14 @@ export default function SignupPage() {
   const [name, setName] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
+  const [phone, setPhone] = useState('')
+  const [countryCode, setCountryCode] = useState(DEFAULT_PHONE_COUNTRY.code)
+  const country = getPhoneCountry(countryCode)
   const [error, setError] = useState<string | null>(null)
+  const [emailError, setEmailError] = useState<string | null>(null)
+  const [acceptedTerms, setAcceptedTerms] = useState(false)
+  const [offline, setOffline] = useState(false)
   const [submitting, setSubmitting] = useState(false)
 
   useEffect(() => {
@@ -27,9 +44,24 @@ export default function SignupPage() {
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault()
     setError(null)
+    setEmailError(null)
+    setOffline(false)
 
-    if (!name.trim() || !email.trim() || !password.trim()) {
-      setError('Please fill in your business name, email, and password.')
+    if (!name.trim() || !email.trim() || !password.trim() || !phone.trim()) {
+      setError('Please fill in your business name, email, password, and phone number.')
+      setSubmitting(false)
+      return
+    }
+
+    if (!EMAIL_PATTERN.test(email.trim())) {
+      setEmailError('Enter a valid email address.')
+      setSubmitting(false)
+      return
+    }
+
+    const normalizedPhone = normalizePhone(phone, country)
+    if (!normalizedPhone.ok) {
+      setError(normalizedPhone.message)
       setSubmitting(false)
       return
     }
@@ -41,70 +73,80 @@ export default function SignupPage() {
       return
     }
 
+    if (isCommonPassword(password)) {
+      setError('That password is too common. Choose something harder to guess.')
+      setSubmitting(false)
+      return
+    }
+
+    if (password !== confirmPassword) {
+      setError('Passwords do not match.')
+      setSubmitting(false)
+      return
+    }
+
+    if (!acceptedTerms) {
+      setError('Accept the terms of service and privacy policy to create your account.')
+      setSubmitting(false)
+      return
+    }
+
     setSubmitting(true)
     try {
-      await signUp(email.trim(), password, name.trim())
-      router.replace('/charge')
+      const challenge = await signUp(
+        email.trim(),
+        password,
+        name.trim(),
+        normalizedPhone.e164,
+        TERMS_VERSION
+      )
+      // #638: store challenge_id in sessionStorage instead of the URL
+      safeSessionStorage.setItem(CHALLENGE_SESSION_KEY, challenge.challenge_id)
+      router.push('/verify?flow=signup')
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Could not create your account')
+      setOffline(isOffline(cause))
       setSubmitting(false)
     }
   }
 
   return (
-    <main className="mx-auto flex min-h-dvh w-full max-w-sm flex-col justify-center gap-8 px-6 py-12">
-      <header className="space-y-2">
-        <h1 className="font-display text-3xl font-semibold tracking-tight">Create your account</h1>
-        <p className="text-muted-foreground text-sm">
-          Takes a minute. You&apos;ll get a payment address straight after.
-        </p>
-      </header>
+    <main className="font-brand mx-auto flex min-h-dvh w-full max-w-sm flex-col justify-center gap-8 px-6 py-12">
+      <AuthHeader
+        title="Create your account"
+        subtitle="Takes a minute. You'll get a payment address straight after."
+      />
 
       <form noValidate onSubmit={handleSubmit} className="flex flex-col gap-4">
         {error && (
-          <Alert variant="destructive">
+          <Alert variant={offline ? 'notice' : 'destructive'}>
+            {offline && <WifiOff className="size-4" aria-hidden />}
             <AlertDescription>{error}</AlertDescription>
           </Alert>
         )}
 
-        <div className="space-y-2">
-          <Label htmlFor="name">Business name</Label>
-          <Input
-            id="name"
-            autoComplete="organization"
-            required
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-          />
-        </div>
+        <SignupFields
+          name={name}
+          onNameChange={setName}
+          email={email}
+          onEmailChange={(value) => {
+            setEmail(value)
+            if (emailError) setEmailError(null)
+          }}
+          emailError={emailError}
+          phone={phone}
+          onPhoneChange={setPhone}
+          countryCode={countryCode}
+          onCountryCodeChange={setCountryCode}
+          country={country}
+          password={password}
+          onPasswordChange={setPassword}
+          confirmPassword={confirmPassword}
+          onConfirmPasswordChange={setConfirmPassword}
+          minPasswordLength={MIN_PASSWORD_LENGTH}
+        />
 
-        <div className="space-y-2">
-          <Label htmlFor="email">Email</Label>
-          <Input
-            id="email"
-            type="email"
-            autoComplete="email"
-            required
-            value={email}
-            onChange={(event) => setEmail(event.target.value)}
-          />
-        </div>
-
-        <div className="space-y-2">
-          <Label htmlFor="password">Password</Label>
-          <Input
-            id="password"
-            type="password"
-            autoComplete="new-password"
-            required
-            minLength={MIN_PASSWORD_LENGTH}
-            value={password}
-            onChange={(event) => setPassword(event.target.value)}
-          />
-          <p className="text-muted-foreground text-xs">
-            At least {MIN_PASSWORD_LENGTH} characters.
-          </p>
-        </div>
+        <ConsentCheckbox checked={acceptedTerms} onCheckedChange={setAcceptedTerms} />
 
         <Button type="submit" size="lg" disabled={submitting} className="mt-2">
           {submitting ? 'Creating account…' : 'Create account'}

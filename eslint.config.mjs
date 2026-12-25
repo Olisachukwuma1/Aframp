@@ -1,5 +1,6 @@
 import nextPlugin from '@next/eslint-plugin-next'
 import jsxA11y from 'eslint-plugin-jsx-a11y'
+import reactHooks from 'eslint-plugin-react-hooks'
 import prettierConfig from 'eslint-config-prettier'
 import tseslint from 'typescript-eslint'
 
@@ -10,8 +11,8 @@ import tseslint from 'typescript-eslint'
 // that patch entirely.
 const config = [
   {
-    // public/sw.js and workbox-*.js are generated PWA build output, not
-    // hand-written source — coverage/ is the Jest coverage report.
+    // Public assets are runtime files, not hand-written source;
+    // coverage/ is the Jest coverage report.
     ignores: [
       '.next/**',
       'node_modules/**',
@@ -23,9 +24,20 @@ const config = [
       '*.d.ts',
     ],
   },
-  nextPlugin.flatConfig.coreWebVitals,
+  nextPlugin.configs['core-web-vitals'],
   jsxA11y.flatConfigs.recommended,
   ...tseslint.configs.recommended,
+  {
+    // Only the two classic hook rules: rules-of-hooks catches conditional /
+    // looped hook calls, exhaustive-deps catches missing effect/memo/callback
+    // dependencies. (v7's `recommended` preset also turns on the React
+    // Compiler rules, which this codebase hasn't adopted.)
+    plugins: { 'react-hooks': reactHooks },
+    rules: {
+      'react-hooks/rules-of-hooks': 'error',
+      'react-hooks/exhaustive-deps': 'warn',
+    },
+  },
   {
     rules: {
       'no-console': ['error', { allow: ['warn', 'error'] }],
@@ -46,7 +58,7 @@ const config = [
   {
     // CLI scripts: console output is the interface, and they run directly
     // via `node`, so CommonJS require() is the point rather than a mistake.
-    files: ['scripts/**/*.js'],
+    files: ['scripts/**/*.js', 'scripts/**/*.mjs'],
     rules: {
       'no-console': 'off',
       '@typescript-eslint/no-require-imports': 'off',
